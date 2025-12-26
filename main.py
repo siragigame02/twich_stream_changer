@@ -25,6 +25,9 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import requests
 import webbrowser
+import threading
+import urllib.parse
+from http.server import HTTPServer, BaseHTTPRequestHandler
 
 JSON_FILE = "stream_profiles.json"
 
@@ -34,6 +37,39 @@ REDIRECT_URI = "http://localhost:3000"
 # 必要なスコープ。タイトル/カテゴリ変更には channel:manage:broadcast があればよい
 REQUIRED_SCOPES = ["channel:manage:broadcast"]
 
+# OAuth用のローカルサーバー
+class OAuthCallbackHandler(BaseHTTPRequestHandler):
+    auth_code = None
+    
+    def do_GET(self):
+        # URLからクエリパラメータを解析
+        parsed_path = urllib.parse.urlparse(self.path)
+        params = urllib.parse.parse_qs(parsed_path.query)
+        
+        if 'code' in params:
+            OAuthCallbackHandler.auth_code = params['code'][0]
+            self.send_response(200)
+            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write("""
+                <html><body style="font-family: sans-serif; text-align: center; padding-top: 50px;">
+                <h2>✓ 認証成功！</h2>
+                <p>このウィンドウを閉じて、アプリケーションに戻ってください。</p>
+                </body></html>
+            """.encode('utf-8'))
+        else:
+            self.send_response(400)
+            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write("""
+                <html><body style="font-family: sans-serif; text-align: center; padding-top: 50px;">
+                <h2>✗ 認証失敗</h2>
+                <p>認証コードが見つかりませんでした。</p>
+                </body></html>
+            """.encode('utf-8'))
+    
+    def log_message(self, format, *args):
+        pass  # ログを抑制
 
 # =========================
 # JSON 読み書きユーティリティ
@@ -91,6 +127,25 @@ def twitch_get_headers(twitch_conf):
         "Content-Type": "application/json",
     }
 
+def api_call_with_refresh(func, twitch_conf, config_data, *args, **kwargs):
+    """
+    API呼び出しを実行し、401エラーの場合は自動的にトークンをリフレッシュして再試行
+    """
+    try:
+        return func(twitch_conf, *args, **kwargs)
+    except RuntimeError as e:
+        error_msg = str(e)
+        # 401 Unauthorizedの場合はトークンリフレッシュを試みる
+        if "401" in error_msg or "Unauthorized" in error_msg:
+            try:
+                twitch_conf = refresh_access_token(twitch_conf)
+                config_data["twitch"] = twitch_conf
+                save_config(config_data)
+                # リフレッシュ後に再試行
+                return func(twitch_conf, *args, **kwargs)
+            except Exception as refresh_error:
+                raise RuntimeError(f"トークンの自動更新に失敗しました: {refresh_error}")
+        raise
 
 def twitch_get_channel_info(twitch_conf):
     """
@@ -521,11 +576,13 @@ class App(tk.Tk):
         row += 1
         btn_frame = tk.Frame(frame)
         btn_frame.grid(row=row, column=0, columnspan=2, sticky="w", padx=5, pady=5)
-
-        ttk.Button(btn_frame, text="認証URLを開く", command=self.on_open_auth_url).pack(side=tk.LEFT, padx=3)
-        ttk.Button(btn_frame, text="コードからトークン取得", command=self.on_get_tokens_from_code).pack(side=tk.LEFT, padx=3)
-        ttk.Button(btn_frame, text="トークン更新", command=self.on_refresh_token).pack(side=tk.LEFT, padx=3)
-        ttk.Button(btn_frame, text="接続テスト", command=self.on_test_connection).pack(side=tk.LEFT, padx=3)
+        
+        # 既存のボタン3つを削除して、以下の1つに置き換え
+        ttk.Button(btn_frame, text="認証して接続テスト", command=self.on_open_auth_url).pack(side=tk.LEFT, padx=3)
+        #ttk.Button(btn_frame, text="認証URLを開く", command=self.on_open_auth_url).pack(side=tk.LEFT, padx=3)
+        #ttk.Button(btn_frame, text="コードからトークン取得", command=self.on_get_tokens_from_code).pack(side=tk.LEFT, padx=3)
+        #ttk.Button(btn_frame, text="トークン更新", command=self.on_refresh_token).pack(side=tk.LEFT, padx=3)
+        #ttk.Button(btn_frame, text="接続テスト", command=self.on_test_connection).pack(side=tk.LEFT, padx=3)
         ttk.Button(btn_frame, text="設定保存", command=self.on_save_twitch_settings).pack(side=tk.LEFT, padx=3)
 
     def create_series_frame(self):
@@ -625,7 +682,7 @@ class App(tk.Tk):
 
     def on_open_auth_url(self):
         """
-        認証URLをブラウザで開く
+        認証を自動で行う（ローカルサーバーで認可コードを自動取得）
         """
         try:
             tconf = self.sync_twitch_conf_from_vars()
@@ -633,14 +690,62 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror("エラー", f"認証URLの生成に失敗しました:\n{e}")
             return
-
+        
+        # ローカルサーバーを起動
+        OAuthCallbackHandler.auth_code = None
+        server = HTTPServer(('localhost', 3000), OAuthCallbackHandler)
+        
+        def run_server():
+            server.handle_request()  # 1リクエストのみ処理
+        
+        # バックグラウンドでサーバー起動
+        server_thread = threading.Thread(target=run_server, daemon=True)
+        server_thread.start()
+        
+        # ブラウザで認証画面を開く
         webbrowser.open(url)
-        messagebox.showinfo(
-            "認可コード取得手順",
-            "ブラウザでTwitchの認証画面が開きます。\n"
-            "認可後、リダイレクト先URLの「code=...」パラメータをこの画面の\n"
-            "『認可コード』欄に貼り付けてください。"
-        )
+        
+        # 認可コードの取得を待機（最大30秒）
+        for _ in range(30):
+            if OAuthCallbackHandler.auth_code is not None:
+                break
+            self.after(1000)  # 1秒待機
+            self.update()
+        
+        if OAuthCallbackHandler.auth_code is None:
+            messagebox.showerror("エラー", "認証がタイムアウトしました。もう一度お試しください。")
+            return
+        
+        # 認可コードからトークンを取得
+        try:
+            tconf = exchange_code_for_tokens(tconf, OAuthCallbackHandler.auth_code)
+            self.config_data["twitch"] = tconf
+            save_config(self.config_data)
+            self.sync_vars_from_twitch_conf()
+            
+            # 接続テストも実行
+            try:
+                user_id, ch_info = twitch_get_channel_info(tconf)
+                self.config_data["twitch"]["channel_id"] = user_id
+                save_config(self.config_data)
+                
+                title = ch_info.get("title", "")
+                game_name = ch_info.get("game_name", "")
+                messagebox.showinfo(
+                    "認証成功",
+                    f"認証と接続テストに成功しました！\n\n"
+                    f"チャンネルID: {user_id}\n"
+                    f"現在のタイトル: {title}\n"
+                    f"カテゴリー: {game_name}"
+                )
+            except Exception as e:
+                messagebox.showwarning(
+                    "注意",
+                    f"認証には成功しましたが、接続テストでエラーが発生しました:\n{e}\n\n"
+                    f"設定を確認してください。"
+                )
+        except Exception as e:
+            messagebox.showerror("エラー", f"トークン取得に失敗しました:\n{e}")
 
     def on_get_tokens_from_code(self):
         """
@@ -675,20 +780,24 @@ class App(tk.Tk):
             messagebox.showerror("エラー", f"トークン更新に失敗しました:\n{e}")
 
     def on_test_connection(self):
-        self.on_save_twitch_settings()  # 一旦保存してから試す
-        tconf = self.config_data["twitch"]
-        try:
-            user_id, ch_info = twitch_get_channel_info(tconf)
-        except Exception as e:
-            messagebox.showerror("接続エラー", f"接続テストに失敗しました:\n{e}")
-            return
+            self.on_save_twitch_settings()  # 一旦保存してから試す
+            tconf = self.config_data["twitch"]
+            try:
+                user_id, ch_info = api_call_with_refresh(
+                    twitch_get_channel_info,
+                    tconf,
+                    self.config_data
+                )
+            except Exception as e:
+                messagebox.showerror("接続エラー", f"接続テストに失敗しました:\n{e}")
+                return
 
-        self.config_data["twitch"]["channel_id"] = user_id
-        save_config(self.config_data)
+            self.config_data["twitch"]["channel_id"] = user_id
+            save_config(self.config_data)
 
-        title = ch_info.get("title", "")
-        game_name = ch_info.get("game_name", "")
-        messagebox.showinfo("接続成功", f"チャンネルID: {user_id}\nタイトル: {title}\nカテゴリー: {game_name}")
+            title = ch_info.get("title", "")
+            game_name = ch_info.get("game_name", "")
+            messagebox.showinfo("接続成功", f"チャンネルID: {user_id}\nタイトル: {title}\nカテゴリー: {game_name}")
 
     # -------------
     # シリーズ一覧 操作
@@ -802,7 +911,13 @@ class App(tk.Tk):
             title = template  # 万が一 $count が無くてもそのまま
 
         try:
-            twitch_update_channel(tconf, title, category_id=category_id)
+            api_call_with_refresh(
+                twitch_update_channel,
+                tconf,
+                self.config_data,
+                title,
+                category_id=category_id
+            )
         except Exception as e:
             messagebox.showerror("エラー", f"Twitchへの適用に失敗しました:\n{e}")
             return
